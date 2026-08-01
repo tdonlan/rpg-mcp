@@ -14,6 +14,8 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import express from 'express';
 import { z } from 'zod';
 
 // Load .env BEFORE anything reads process.env (provider keys, agent config, etc.)
@@ -222,7 +224,8 @@ async function main() {
   // =========================================================================
   
   const args = process.argv.slice(2);
-  const transportType = args.includes('--tcp') ? 'tcp'
+  const transportType = (args.includes('--sse') || args.includes('--http') || process.env.PORT) ? 'sse'
+    : args.includes('--tcp') ? 'tcp'
     : (args.includes('--unix') || args.includes('--socket')) ? 'unix'
     : (args.includes('--ws') || args.includes('--websocket')) ? 'websocket'
     : 'stdio';
@@ -231,7 +234,7 @@ async function main() {
     const index = args.indexOf(name);
     return index !== -1 ? args[index + 1] : undefined;
   };
-  const networkHost = getArgValue('--host') || '127.0.0.1';
+  const networkHost = getArgValue('--host') || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
   const transportToken = getArgValue('--transport-token') || process.env.RPG_MCP_TRANSPORT_TOKEN;
   const maxMessageBytes = parseInt(getArgValue('--max-message-bytes') || '1048576', 10);
 
@@ -242,7 +245,63 @@ async function main() {
     console.error('[Server] WARNING: network transport is not bound to loopback and no transport token is configured.');
   }
 
-  if (transportType === 'tcp') {
+  if (transportType === 'sse') {
+    const port = getArgValue('--port') 
+      ? parseInt(getArgValue('--port')!, 10) 
+      : (process.env.PORT ? parseInt(process.env.PORT, 10) : 3000);
+
+    const app = express();
+
+    // CORS Middleware
+    app.use((req, res, next) => {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      if (req.method === 'OPTIONS') {
+        res.sendStatus(200);
+        return;
+      }
+      next();
+    });
+
+    app.use(express.json());
+
+    // Keep track of active transports by session ID
+    const transports = new Map<string, SSEServerTransport>();
+
+    app.get('/sse', async (_req, res) => {
+      console.error('[Server] SSE connection requested');
+      const transport = new SSEServerTransport('/messages', res);
+      const sessionId = transport.sessionId;
+      transports.set(sessionId, transport);
+
+      res.on('close', () => {
+        console.error(`[Server] SSE connection closed for session ${sessionId}`);
+        transports.delete(sessionId);
+      });
+
+      await server.connect(transport);
+      console.error(`[Server] SSE session ${sessionId} connected`);
+    });
+
+    app.post('/messages', async (req, res) => {
+      const sessionId = req.query.sessionId as string;
+      if (!sessionId) {
+        res.status(400).send('Missing sessionId query parameter');
+        return;
+      }
+      const transport = transports.get(sessionId);
+      if (!transport) {
+        res.status(404).send(`Session ${sessionId} not found`);
+        return;
+      }
+      await transport.handlePostMessage(req, res);
+    });
+
+    app.listen(port, networkHost, () => {
+      console.error(`RPG MCP Server running on SSE http://${networkHost}:${port}`);
+    });
+  } else if (transportType === 'tcp') {
     const { TCPServerTransport } = await import('./transport/tcp.js');
     const port = getArgValue('--port') ? parseInt(getArgValue('--port')!, 10) : 3000;
 
